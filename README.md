@@ -1,0 +1,132 @@
+# LogLens 🔍
+
+> Analyze log files from the terminal: what failed, how often, and when.
+
+LogLens reads log files in common formats, auto-detects the format
+per line, and reports the things you need during an incident: counts
+by severity, the most repeated errors with volatile parts (IPs,
+UUIDs, numbers) normalized away so similar failures group together,
+an hourly timeline, and HTTP status/IP/path breakdowns for access
+logs. Standard library only, no dependencies.
+
+![Python](https://img.shields.io/badge/python-3.12+-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+![Tests](https://github.com/razvanwir/LogLens/actions/workflows/tests.yml/badge.svg)
+
+## Install
+
+```bash
+pipx install git+https://github.com/razvanwir/LogLens.git
+loglens /var/log/app.log
+```
+
+Or from a clone:
+
+```bash
+git clone https://github.com/razvanwir/LogLens.git
+cd LogLens
+python loglens.py /var/log/app.log
+```
+
+## Supported formats
+
+Format is detected per line, so mixed files work. Lines that match
+nothing are counted as unparsed, never crashed on.
+
+| Format | Example |
+|--------|---------|
+| Generic timestamp + level | `2026-12-20 10:15:00 ERROR Database connection failed` |
+| ISO 8601, bracketed level | `2026-12-20T10:15:00.123+02:00 [WARN] Disk almost full` |
+| Apache/Nginx access (combined) | `192.168.1.10 - frank [20/Dec/2026:10:15:00 +0200] "GET / HTTP/1.1" 200 1234 "-" "Mozilla/5.0"` |
+| Syslog | `Dec 20 10:15:00 webserver sshd[1234]: Accepted password for razvan` |
+
+Level aliases are normalized: `WARNING` → `WARN`, `FATAL`/`CRIT` →
+`CRITICAL`, and so on. For access logs, 5xx counts as `ERROR` and
+4xx as `WARN`. Syslog lines without a level keyword count as `INFO`;
+syslog timestamps have no year, so the current year is assumed for
+the timeline.
+
+## Usage
+
+```bash
+loglens app.log                  # full report
+loglens app.log access.log       # several files at once
+cat app.log | loglens -          # read stdin
+loglens app.log --top 5          # top 5 errors/IPs/paths
+loglens app.log --level ERROR    # breakdowns for ERROR and above
+loglens app.log --format json    # machine-readable output
+```
+
+### Example output
+
+```
+$ loglens sample.log
+Lines: 11 (parsed 10, unparsed 1)
+Formats: access 3, generic 5, syslog 2
+
+By level:
+  DEBUG    0
+  INFO     3
+  WARN     2
+  ERROR    5
+  CRITICAL 0
+
+Top errors (normalized):
+      2  Connection to <ip> failed after <n> retries
+      1  Request <uuid> timed out
+      1  POST /login <n>
+      1  ERROR disk failure on sda
+
+Timeline (per hour):
+  2026-12-20 09:00      4  ####################
+  2026-12-20 10:00      6  ##############################
+
+HTTP status codes:
+  200  1
+  404  1
+  500  1
+  5xx total: 1
+
+Top IPs:
+      2  192.168.1.10
+      1  192.168.1.11
+
+Top paths:
+      1  /index.html
+      1  /missing
+      1  /login
+```
+
+Note how the two database connection failures, to different hosts
+with different retry counts, group into one line. That normalization
+(IPs, UUIDs, hex ids, quoted strings, numbers) is the point: during
+an incident you want "this failure happened 2,000 times", not 2,000
+nearly identical lines.
+
+## Options
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `FILE...` | Log file(s) to analyze; `-` reads stdin | (required) |
+| `--top N` | Top errors/IPs/paths to show | `10` |
+| `--level LEVEL` | Breakdowns only for this level and above (`DEBUG`…`CRITICAL`) | all |
+| `--format` | `text` or `json` | `text` |
+| `--version` | Print version and exit | — |
+
+Exit code is `2` with a clear message if a file cannot be read.
+
+## Development
+
+Run the test suite (standard library `unittest`, no network needed):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Tests cover the three parsers, message normalization/grouping,
+statistics, the level filter, and the CLI (text/JSON output, stdin,
+multiple files, missing file). CI runs them on Python 3.12 and 3.13.
+
+## License
+
+MIT — see [LICENSE](LICENSE)
