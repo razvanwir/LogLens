@@ -15,13 +15,23 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
+
+# Hand-drawn slant lettering. Pure ASCII on purpose: it renders the
+# same in every terminal/font, no emoji, no color needed to read it.
+BANNER = r"""    __                 __
+   / /   ____  ____ _/ /   ___  ____  _____
+  / /   / __ \/ __ `/ /   / _ \/ __ \/ ___/
+ / /___/ /_/ / /_/ / /___/  __/ / / (__  )
+/_____/\____/\__, /_____/\___/_/ /_/____/
+            /____/"""
 
 LEVELS = ("DEBUG", "INFO", "WARN", "ERROR", "CRITICAL")
 
@@ -336,7 +346,125 @@ def _clean(text: str) -> str:
     return _CONTROL_RE.sub("\ufffd", text)
 
 
-def format_text(report: Report) -> str:
+# --- terminal presentation -------------------------------------------
+# The banner, color and box-drawing are interactive-only dressing.
+# Piped or redirected output stays plain and byte-stable for scripts,
+# and NO_COLOR (https://no-color.org) turns color -- and the banner --
+# off even on a terminal.
+
+# level -> (unicode symbol, ASCII fallback, ANSI color)
+_LEVEL_STYLE = {
+    "DEBUG": ("·", ".", "2"),        # dim
+    "INFO": ("●", "i", "36"),        # cyan
+    "WARN": ("▲", "!", "33"),        # yellow
+    "ERROR": ("✖", "x", "31"),       # red
+    "CRITICAL": ("◆", "X", "1;31"),  # bold red
+}
+
+
+def _is_tty(stream) -> bool:
+    isatty = getattr(stream, "isatty", None)
+    try:
+        return bool(isatty and isatty())
+    except (ValueError, OSError):
+        return False
+
+
+def should_show_banner(stream=None, *, no_banner: bool = False,
+                       quiet: bool = False,
+                       output_format: str = "text",
+                       environ=None) -> bool:
+    """Banner only for interactive text runs.
+
+    Suppressed when stdout is piped/redirected, with --no-banner
+    (or a hypothetical --quiet), for --format json, and whenever
+    NO_COLOR is set (to any value, including empty).
+    """
+    if no_banner or quiet or output_format != "text":
+        return False
+    env = os.environ if environ is None else environ
+    if "NO_COLOR" in env:
+        return False
+    return _is_tty(sys.stdout if stream is None else stream)
+
+
+def should_use_color(stream=None, *, output_format: str = "text",
+                     environ=None) -> bool:
+    """Color only on a TTY, for text output, with NO_COLOR unset."""
+    if output_format != "text":
+        return False
+    env = os.environ if environ is None else environ
+    if "NO_COLOR" in env:
+        return False
+    return _is_tty(sys.stdout if stream is None else stream)
+
+
+def _supports_unicode(stream) -> bool:
+    encoding = getattr(stream, "encoding", None)
+    if not encoding:
+        return True
+    return "utf" in encoding.lower().replace("_", "-")
+
+
+def _enable_windows_ansi() -> None:
+    """Turn on VT escape processing on legacy Windows consoles."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass  # color is cosmetic; never fail the run over it
+
+
+def _paint(text: str, code: str, enabled: bool) -> str:
+    return f"\x1b[{code}m{text}\x1b[0m" if enabled else text
+
+
+def render_banner(color: bool = False) -> str:
+    tagline = f"  log file analyzer  |  v{__version__}"
+    return (f"{_paint(BANNER, '1;36', color)}\n"
+            f"{_paint(tagline, '2', color)}")
+
+
+def _section(title: str, width: int, unicode_ok: bool,
+             color: bool) -> str:
+    rule = "─" if unicode_ok else "-"
+    head = f"{rule * 2} {title} "
+    line = head + rule * max(2, width - len(head))
+    return _paint(line, "1", color)
+
+
+def _bar(count: int, peak: int, width: int, unicode_ok: bool,
+         track: bool = False) -> str:
+    filled = round(width * count / peak) if peak else 0
+    if count and not filled:
+        filled = 1
+    fill, empty = ("█", "░") if unicode_ok else ("#", "-")
+    bar = fill * filled
+    return bar + empty * (width - filled) if track else bar
+
+
+def _status_style(code: int) -> tuple[str, str, str]:
+    """(unicode symbol, ASCII fallback, ANSI color) for an HTTP code."""
+    if 200 <= code < 300:
+        return "✓", "+", "32"
+    if 300 <= code < 400:
+        return "→", ">", "36"
+    if 400 <= code < 500:
+        return "▲", "!", "33"
+    if code >= 500:
+        return "✖", "x", "31"
+    return "●", ".", "2"
+
+
+def _format_text_plain(report: Report) -> str:
     lines = [
         f"Lines: {report.total_lines} "
         f"(parsed {report.parsed_lines}, "
@@ -386,6 +514,93 @@ def format_text(report: Report) -> str:
     return "\n".join(lines)
 
 
+def _format_text_fancy(report: Report, *, color: bool = False,
+                       unicode_ok: bool = True,
+                       width: int = 64) -> str:
+    """Interactive presentation: section rules, aligned tables,
+    status symbols (ASCII fallback when unicode_ok is False)."""
+    width = max(40, width)
+
+    def section(title: str) -> str:
+        return _section(title, width, unicode_ok, color)
+
+    lines = [section("Summary"),
+             f"  {'lines':<8} {report.total_lines}"
+             f"   parsed {report.parsed_lines}"
+             f"   unparsed {report.unparsed_lines}"]
+    if report.by_format:
+        formats = ", ".join(
+            f"{name} {count}"
+            for name, count in sorted(report.by_format.items()))
+        lines.append(f"  {'formats':<8} {formats}")
+
+    lines += ["", section("By level")]
+    counts = [report.by_level.get(level, 0) for level in LEVELS]
+    count_w = max(len(str(c)) for c in counts)
+    peak = max(counts, default=0)
+    for level, count in zip(LEVELS, counts):
+        symbol, fallback, code = _LEVEL_STYLE[level]
+        mark = symbol if unicode_ok else fallback
+        label = _paint(f"{mark} {level:<8}", code, color)
+        bar = _paint(_bar(count, peak, 20, unicode_ok, track=True),
+                     code, color)
+        share = (round(100 * count / report.parsed_lines)
+                 if report.parsed_lines else 0)
+        lines.append(f"  {label} {count:>{count_w}}  {bar}  {share:>3}%")
+
+    if report.top_errors:
+        lines += ["", section("Top errors (normalized)")]
+        count_w = max(len(str(i["count"])) for i in report.top_errors)
+        for item in report.top_errors:
+            lines.append(f"  {item['count']:>{count_w}}  "
+                         f"{_clean(item['message'])}")
+
+    if report.timeline:
+        lines += ["", section("Timeline (per hour)")]
+        peak = max(report.timeline.values())
+        count_w = max(len(str(c)) for c in report.timeline.values())
+        for hour, count in report.timeline.items():
+            bar = _paint(_bar(count, peak, 30, unicode_ok),
+                         "36", color)
+            lines.append(f"  {hour}  {count:>{count_w}}  {bar}")
+
+    if report.status_codes:
+        lines += ["", section("HTTP status codes")]
+        count_w = max(len(str(c)) for c in report.status_codes.values())
+        for code, count in sorted(report.status_codes.items()):
+            symbol, fallback, ansi = _status_style(code)
+            mark = symbol if unicode_ok else fallback
+            label = _paint(f"{mark} {code}", ansi, color)
+            lines.append(f"  {label}  {count:>{count_w}}")
+        lines.append(f"    5xx total: {report.server_errors}")
+    if report.top_ips:
+        lines += ["", section("Top IPs")]
+        count_w = max(len(str(i["count"])) for i in report.top_ips)
+        for item in report.top_ips:
+            lines.append(f"  {item['count']:>{count_w}}  "
+                         f"{_clean(item['ip'])}")
+    if report.top_paths:
+        lines += ["", section("Top paths")]
+        count_w = max(len(str(i["count"])) for i in report.top_paths)
+        for item in report.top_paths:
+            lines.append(f"  {item['count']:>{count_w}}  "
+                         f"{_clean(item['path'])}")
+
+    return "\n".join(lines)
+
+
+def format_text(report: Report, *, color: bool = False,
+                fancy: bool = False, unicode_ok: bool = True,
+                width: int = 64) -> str:
+    """Render a report. Defaults are the plain, script-stable form;
+    `fancy` (interactive terminals) adds section rules, aligned
+    tables and status symbols, with color only if asked for."""
+    if not fancy:
+        return _format_text_plain(report)
+    return _format_text_fancy(report, color=color,
+                              unicode_ok=unicode_ok, width=width)
+
+
 def read_inputs(paths: list[str]) -> Iterator[str]:
     """Yield input lines one at a time. '-' means stdin.
 
@@ -419,6 +634,10 @@ def _level_arg(raw: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Remember the terminal's native encoding before reconfiguring:
+    # a non-UTF-8 console gets ASCII symbols/separators instead of
+    # box-drawing characters it may not have glyphs for.
+    unicode_ok = _supports_unicode(sys.stdout)
     # Log content is UTF-8; don't crash printing diacritics/emoji
     # under a C/ASCII locale.
     for stream in (sys.stdout, sys.stderr):
@@ -431,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="loglens",
-        description="🔍 Analyze log files: error counts, top repeated "
+        description="Analyze log files: error counts, top repeated "
                     "failures, hourly timeline, HTTP breakdowns. "
                     "Formats are auto-detected per line.",
     )
@@ -447,6 +666,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", type=str.lower,
                         choices=["text", "json"],
                         default="text", help="Output format")
+    parser.add_argument("--no-banner", action="store_true",
+                        help="Don't show the ASCII banner on "
+                             "interactive runs (it is already "
+                             "suppressed when piped, with "
+                             "--format json, or when NO_COLOR is set)")
     parser.add_argument("--version", action="version",
                         version=f"loglens {__version__}")
     args = parser.parse_args(argv)
@@ -465,11 +689,22 @@ def main(argv: list[str] | None = None) -> int:
               f"{e.strerror or e}", file=sys.stderr)
         return 2
 
+    use_color = should_use_color(output_format=args.format)
+    if use_color:
+        _enable_windows_ansi()
     try:
         if args.format == "json":
             print(json.dumps(report.to_dict(), indent=2))
         else:
-            print(format_text(report))
+            if should_show_banner(no_banner=args.no_banner,
+                                  output_format=args.format):
+                print(render_banner(color=use_color))
+                print()
+            columns = shutil.get_terminal_size((72, 20)).columns
+            print(format_text(
+                report, color=use_color,
+                fancy=_is_tty(sys.stdout), unicode_ok=unicode_ok,
+                width=min(72, max(40, columns - 1))))
     except BrokenPipeError:
         # e.g. `loglens big.log | head`: exit quietly instead of
         # dumping a traceback (and a second one at shutdown flush).

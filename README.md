@@ -55,47 +55,63 @@ cat app.log | loglens -          # read stdin
 loglens app.log --top 5          # top 5 errors/IPs/paths
 loglens app.log --level ERROR    # breakdowns for ERROR and above
 loglens app.log --format json    # machine-readable output
+loglens app.log --no-banner      # hide the interactive banner
 ```
 
 ### Example output
 
 ```
 $ loglens sample.log
-Lines: 11 (parsed 10, unparsed 1)
-Formats: access 3, generic 5, syslog 2
+    __                 __
+   / /   ____  ____ _/ /   ___  ____  _____
+  / /   / __ \/ __ `/ /   / _ \/ __ \/ ___/
+ / /___/ /_/ / /_/ / /___/  __/ / / (__  )
+/_____/\____/\__, /_____/\___/_/ /_/____/
+            /____/
+  log file analyzer  |  v0.1.2
 
-By level:
-  DEBUG    0
-  INFO     3
-  WARN     2
-  ERROR    5
-  CRITICAL 0
+── Summary ─────────────────────────────────────────────────────
+  lines    11   parsed 10   unparsed 1
+  formats  access 3, generic 5, syslog 2
 
-Top errors (normalized):
-      2  Connection to <ip> failed after <n> retries
-      1  Request <uuid> timed out
-      1  POST /login <n>
-      1  ERROR disk failure on sda
+── By level ────────────────────────────────────────────────────
+  · DEBUG    0  ░░░░░░░░░░░░░░░░░░░░    0%
+  ● INFO     3  ████████████░░░░░░░░   30%
+  ▲ WARN     2  ████████░░░░░░░░░░░░   20%
+  ✖ ERROR    5  ████████████████████   50%
+  ◆ CRITICAL 0  ░░░░░░░░░░░░░░░░░░░░    0%
 
-Timeline (per hour):
-  2026-12-20 09:00      4  ####################
-  2026-12-20 10:00      6  ##############################
+── Top errors (normalized) ─────────────────────────────────────
+  2  Connection to <ip> failed after <n> retries
+  1  Request <uuid> timed out
+  1  ERROR disk failure on sda
+  1  POST /login <n>
 
-HTTP status codes:
-  200  1
-  404  1
-  500  1
-  5xx total: 1
+── Timeline (per hour) ─────────────────────────────────────────
+  2026-12-20 09:00  4  ████████████████████
+  2026-12-20 10:00  6  ██████████████████████████████
 
-Top IPs:
-      2  192.168.1.10
-      1  192.168.1.11
+── HTTP status codes ───────────────────────────────────────────
+  ✓ 200  1
+  ▲ 404  1
+  ✖ 500  1
+    5xx total: 1
 
-Top paths:
-      1  /index.html
-      1  /missing
-      1  /login
+── Top IPs ─────────────────────────────────────────────────────
+  2  192.168.1.10
+  1  192.168.1.11
+
+── Top paths ───────────────────────────────────────────────────
+  1  /index.html
+  1  /missing
+  1  /login
 ```
+
+On an interactive terminal the report is colorized (levels and HTTP
+statuses) under the ASCII banner above. Piped or redirected output,
+`--format json`, and runs with `NO_COLOR` set stay plain — no banner,
+no color — so scripts see stable text; `--no-banner` hides just the
+banner interactively.
 
 Note how the two database connection failures, to different hosts
 with different retry counts, group into one line. That normalization
@@ -111,6 +127,7 @@ nearly identical lines.
 | `--top N` | Top errors/IPs/paths to show | `10` |
 | `--level LEVEL` | Breakdowns only for this level and above (`DEBUG`…`CRITICAL`, case-insensitive, aliases like `WARNING` ok) | all |
 | `--format` | `text` or `json` | `text` |
+| `--no-banner` | Hide the ASCII banner on interactive runs (already suppressed when piped, with `--format json`, or when `NO_COLOR` is set) | off |
 | `--version` | Print version and exit | — |
 
 Exit code is `2` with a clear message if a file cannot be read.

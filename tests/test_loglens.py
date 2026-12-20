@@ -232,6 +232,144 @@ class CliTests(unittest.TestCase):
         self.assertRegex(loglens.__version__, r"^\d+\.\d+\.\d+$")
 
 
+class FakeTty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class BannerTests(unittest.TestCase):
+    """Banner/color are interactive-only dressing (0.1.2)."""
+
+    def write_log(self, lines):
+        f = tempfile.NamedTemporaryFile(
+            "w", suffix=".log", delete=False)
+        f.write("\n".join(lines))
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def run_cli_tty(self, argv, env=None):
+        out, err = FakeTty(), io.StringIO()
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k != "NO_COLOR"}
+        clean_env.update(env or {})
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = loglens.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_banner_is_ascii_art_4_to_6_lines(self):
+        lines = loglens.BANNER.splitlines()
+        self.assertTrue(4 <= len(lines) <= 6)
+        loglens.BANNER.encode("ascii")  # no emoji / unicode art
+        self.assertIn(loglens.__version__, loglens.render_banner())
+        self.assertNotIn("\x1b", loglens.render_banner())
+        self.assertIn("\x1b", loglens.render_banner(color=True))
+
+    def test_should_show_banner_interactive_only(self):
+        tty, pipe = FakeTty(), io.StringIO()
+        self.assertTrue(loglens.should_show_banner(tty, environ={}))
+        self.assertFalse(loglens.should_show_banner(pipe, environ={}))
+        self.assertFalse(loglens.should_show_banner(
+            tty, no_banner=True, environ={}))
+        self.assertFalse(loglens.should_show_banner(
+            tty, quiet=True, environ={}))
+        self.assertFalse(loglens.should_show_banner(
+            tty, output_format="json", environ={}))
+        # NO_COLOR suppresses at any value, including empty.
+        for value in ("1", ""):
+            self.assertFalse(loglens.should_show_banner(
+                tty, environ={"NO_COLOR": value}))
+
+    def test_should_use_color_tty_and_no_color(self):
+        tty, pipe = FakeTty(), io.StringIO()
+        self.assertTrue(loglens.should_use_color(tty, environ={}))
+        self.assertFalse(loglens.should_use_color(pipe, environ={}))
+        self.assertFalse(loglens.should_use_color(
+            tty, environ={"NO_COLOR": "1"}))
+        self.assertFalse(loglens.should_use_color(
+            tty, output_format="json", environ={}))
+
+    def test_tty_run_shows_banner_and_color(self):
+        path = self.write_log(SAMPLE)
+        code, out, _ = self.run_cli_tty([path])
+        self.assertEqual(code, 0)
+        self.assertIn(loglens.BANNER.splitlines()[4], out)
+        self.assertIn("\x1b[", out)
+        self.assertIn("By level", out)
+
+    def test_tty_no_banner_flag_suppresses_banner_only(self):
+        path = self.write_log(SAMPLE)
+        code, out, _ = self.run_cli_tty([path, "--no-banner"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("log file analyzer", out)
+        self.assertIn("By level", out)
+
+    def test_tty_no_color_suppresses_banner_and_color(self):
+        path = self.write_log(SAMPLE)
+        code, out, _ = self.run_cli_tty(
+            [path], env={"NO_COLOR": "1"})
+        self.assertEqual(code, 0)
+        self.assertNotIn("log file analyzer", out)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("By level", out)
+
+    def test_tty_json_has_no_banner_or_color(self):
+        path = self.write_log(SAMPLE)
+        code, out, _ = self.run_cli_tty([path, "--format", "json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total_lines"], 6)
+        self.assertNotIn("\x1b", out)
+
+    def test_piped_run_has_no_banner_or_color(self):
+        path = self.write_log(SAMPLE)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = loglens.main([path, "--no-banner"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("log file analyzer", out.getvalue())
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("By level:", out.getvalue())
+
+    def test_windows_ansi_enable_never_raises(self):
+        loglens._enable_windows_ansi()  # no-op off Windows
+
+
+class PresentationTests(unittest.TestCase):
+    def test_plain_format_is_unchanged_shape(self):
+        text = loglens.format_text(loglens.analyze(SAMPLE))
+        self.assertTrue(text.startswith("Lines: 6 (parsed 5, "
+                                        "unparsed 1)"))
+        self.assertIn("By level:\n  DEBUG    0", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("─", text)
+
+    def test_fancy_format_sections_symbols_and_color(self):
+        report = loglens.analyze(SAMPLE)
+        text = loglens.format_text(report, fancy=True)
+        self.assertIn("── Summary ", text)
+        self.assertIn("── By level ", text)
+        self.assertIn("✖ ERROR", text)
+        self.assertIn("█", text)
+        self.assertNotIn("\x1b", text)
+        colored = loglens.format_text(report, fancy=True, color=True)
+        self.assertIn("\x1b[", colored)
+
+    def test_fancy_ascii_fallback_is_pure_ascii(self):
+        text = loglens.format_text(
+            loglens.analyze(SAMPLE), fancy=True, unicode_ok=False)
+        text.encode("ascii")
+        self.assertIn("-- By level ", text)
+        self.assertIn("x ERROR", text)
+
+    def test_fancy_still_strips_control_chars(self):
+        report = loglens.analyze(
+            ["2026-12-20 10:15:00 ERROR \x1b[31mRED\x1b[0m"])
+        text = loglens.format_text(report, fancy=True)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("RED", text)
+
+
 class EdgeCaseRegressionTests(unittest.TestCase):
     """Regressions for bugs found by probing edge cases (0.1.1)."""
 

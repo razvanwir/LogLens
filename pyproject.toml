@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loglens"
-version = "0.1.1"
+version = "0.1.2"
 description = "Log file analyzer: error counts, top repeated failures, hourly timeline, HTTP breakdowns"
 readme = "README.md"
 license = { text = "MIT" }
