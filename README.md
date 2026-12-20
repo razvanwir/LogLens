@@ -109,7 +109,7 @@ nearly identical lines.
 |------|-------------|---------|
 | `FILE...` | Log file(s) to analyze; `-` reads stdin | (required) |
 | `--top N` | Top errors/IPs/paths to show | `10` |
-| `--level LEVEL` | Breakdowns only for this level and above (`DEBUG`…`CRITICAL`) | all |
+| `--level LEVEL` | Breakdowns only for this level and above (`DEBUG`…`CRITICAL`, case-insensitive, aliases like `WARNING` ok) | all |
 | `--format` | `text` or `json` | `text` |
 | `--version` | Print version and exit | — |
 

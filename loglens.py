@@ -13,14 +13,15 @@ Standard library only. Run `loglens --help` to get started.
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 LEVELS = ("DEBUG", "INFO", "WARN", "ERROR", "CRITICAL")
 
@@ -45,12 +46,11 @@ _LEVEL_ALIASES = {
 _GENERIC_RE = re.compile(
     r"^\[?"
     r"(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?"
-    r"(?:Z|[+-]\d{2}:?\d{2})?)"
+    r"(?:Z|[+-]\d{2}(?::?\d{2})?)?)"
     r"\]?\s+"
     r"\[?(?P<level>DEBUG|INFO|INFORMATION|WARN|WARNING|ERROR|ERR|"
     r"CRITICAL|CRIT|FATAL|ALERT|EMERG)\]?"
-    r"[:\s-]+"
-    r"(?P<message>.*)$",
+    r"(?:[:\s-]+(?P<message>.*))?$",
     re.IGNORECASE,
 )
 
@@ -84,8 +84,15 @@ _UUID_RE = re.compile(
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
 _HEX_RE = re.compile(r"\b(?:0x[0-9a-fA-F]+|[0-9a-fA-F]{16,})\b")
 _NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
-_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+# Single-quoted spans only when the quotes are not part of a word, so
+# contractions/apostrophes ("don't", "O'Brien") are not mistaken for
+# quoted strings and mangled during grouping.
+_QUOTED_RE = re.compile(r"(?<![A-Za-z])'[^']*'(?![A-Za-z])|\"[^\"]*\"")
 _WHITESPACE_RE = re.compile(r"\s+")
+# Control/bidi characters from untrusted log content must not reach
+# the terminal raw in text output (ANSI/OSC escape injection).
+_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
 @dataclass
@@ -140,7 +147,13 @@ class Report:
 
 
 def normalize_level(raw: str) -> str:
-    return _LEVEL_ALIASES[raw.upper()]
+    try:
+        return _LEVEL_ALIASES[raw.upper()]
+    except KeyError:
+        raise ValueError(
+            f"unknown level: {raw!r} "
+            f"(expected one of {', '.join(LEVELS)} or an alias)"
+        ) from None
 
 
 def normalize_message(message: str) -> str:
@@ -160,7 +173,7 @@ def normalize_message(message: str) -> str:
 
 def _parse_generic_timestamp(raw: str) -> datetime | None:
     text = raw.replace(",", ".")
-    if text.endswith("Z"):
+    if text[-1:] in ("Z", "z"):
         text = text[:-1] + "+00:00"
     # fromisoformat handles "2026-12-20 10:15:00" and offsets in 3.11+.
     try:
@@ -181,7 +194,9 @@ def parse_line(line: str) -> Entry | None:
     Returns None for lines that match no known format; callers count
     those as unparsed instead of crashing.
     """
-    text = line.rstrip("\n").rstrip("\r")
+    # Strip a UTF-8 BOM (common at the start of Windows-written logs)
+    # so the first line is not counted as unparsed.
+    text = line.lstrip("\ufeff").rstrip("\n").rstrip("\r")
     if not text.strip():
         return None
 
@@ -209,21 +224,28 @@ def parse_line(line: str) -> Entry | None:
         return Entry(
             timestamp=_parse_generic_timestamp(match["ts"]),
             level=normalize_level(match["level"]),
-            message=match["message"].strip(),
+            message=(match["message"] or "").strip(),
             source_format="generic",
         )
 
     match = _SYSLOG_RE.match(text)
     if match:
         # Syslog timestamps carry no year; use the current year so the
-        # hourly timeline still groups sensibly.
-        try:
-            ts = datetime.strptime(
-                f"{datetime.now().year} {match['ts']}",
-                "%Y %b %d %H:%M:%S",
-            )
-        except ValueError:
-            ts = None
+        # hourly timeline still groups sensibly. Feb 29 in a non-leap
+        # current year falls back to the most recent leap year (the
+        # log line must have come from one) instead of dropping out
+        # of the timeline.
+        ts = None
+        year = datetime.now().year
+        for candidate in range(year, year - 8, -1):
+            try:
+                ts = datetime.strptime(
+                    f"{candidate} {match['ts']}",
+                    "%Y %b %d %H:%M:%S",
+                )
+                break
+            except ValueError:
+                continue
         level_match = _SYSLOG_LEVEL_RE.search(match["message"])
         return Entry(
             timestamp=ts,
@@ -244,13 +266,20 @@ def analyze(lines, top: int = 10, level: str | None = None) -> Report:
     severity) contribute to the error/timeline/access breakdowns;
     line and level counts always cover the whole input.
     """
+    if top < 1:
+        raise ValueError("top must be at least 1")
+    # Accept case-insensitive levels and aliases (e.g. "warning"),
+    # matching the CLI; reject anything else with a clear message
+    # instead of a cryptic tuple.index error.
+    min_severity = (
+        LEVELS.index(normalize_level(level)) if level else 0)
+
     report = Report()
     error_groups: Counter = Counter()
     error_examples: dict[str, str] = {}
     timeline: Counter = Counter()
     ips: Counter = Counter()
     paths: Counter = Counter()
-    min_severity = LEVELS.index(level) if level else 0
 
     for line in lines:
         if not line.strip():
@@ -302,6 +331,11 @@ def analyze(lines, top: int = 10, level: str | None = None) -> Report:
     return report
 
 
+def _clean(text: str) -> str:
+    """Make untrusted log content safe to print to a terminal."""
+    return _CONTROL_RE.sub("\ufffd", text)
+
+
 def format_text(report: Report) -> str:
     lines = [
         f"Lines: {report.total_lines} "
@@ -322,7 +356,7 @@ def format_text(report: Report) -> str:
         lines.append("")
         lines.append("Top errors (normalized):")
         for item in report.top_errors:
-            lines.append(f"  {item['count']:>5}  {item['message']}")
+            lines.append(f"  {item['count']:>5}  {_clean(item['message'])}")
 
     if report.timeline:
         lines.append("")
@@ -342,32 +376,59 @@ def format_text(report: Report) -> str:
         lines.append("")
         lines.append("Top IPs:")
         for item in report.top_ips:
-            lines.append(f"  {item['count']:>5}  {item['ip']}")
+            lines.append(f"  {item['count']:>5}  {_clean(item['ip'])}")
     if report.top_paths:
         lines.append("")
         lines.append("Top paths:")
         for item in report.top_paths:
-            lines.append(f"  {item['count']:>5}  {item['path']}")
+            lines.append(f"  {item['count']:>5}  {_clean(item['path'])}")
 
     return "\n".join(lines)
 
 
-def read_inputs(paths: list[str]) -> list[str]:
-    """Read all input lines. '-' means stdin.
+def read_inputs(paths: list[str]) -> Iterator[str]:
+    """Yield input lines one at a time. '-' means stdin.
 
-    Raises OSError for unreadable files so the CLI can report it.
+    Streaming keeps memory flat on multi-GB logs. Files and stdin
+    are both decoded as UTF-8 with replacement, so binary garbage
+    becomes U+FFFD consistently (stdin's surrogateescape would
+    otherwise leak lone surrogates into the JSON output), and only
+    real newlines split lines (str.splitlines() would also split
+    on \\x0b, \\x85, \\u2028 etc. inside messages).
+
+    Raises OSError for unreadable files, possibly mid-iteration,
+    so the CLI can report it.
     """
-    lines: list[str] = []
     for path in paths:
         if path == "-":
-            lines.extend(sys.stdin.readlines())
+            buffer = getattr(sys.stdin, "buffer", None)
+            if buffer is not None:
+                for raw in buffer:
+                    yield raw.decode("utf-8", errors="replace")
+            else:  # e.g. StringIO in tests / embedded use
+                yield from sys.stdin
         else:
-            lines.extend(
-                Path(path).read_text(errors="replace").splitlines())
-    return lines
+            with open(path, encoding="utf-8",
+                      errors="replace") as handle:
+                yield from handle
+
+
+def _level_arg(raw: str) -> str:
+    """argparse type for --level: case-insensitive, aliases allowed."""
+    return _LEVEL_ALIASES.get(raw.upper(), raw.upper())
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Log content is UTF-8; don't crash printing diacritics/emoji
+    # under a C/ASCII locale.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
     parser = argparse.ArgumentParser(
         prog="loglens",
         description="🔍 Analyze log files: error counts, top repeated "
@@ -379,10 +440,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--top", type=int, default=10,
                         help="How many top errors/IPs/paths to show "
                              "(default 10)")
-    parser.add_argument("--level", choices=LEVELS, default=None,
+    parser.add_argument("--level", type=_level_arg, choices=LEVELS,
+                        default=None,
                         help="Only count entries at this level or above "
-                             "in the breakdowns")
-    parser.add_argument("--format", choices=["text", "json"],
+                             "in the breakdowns (case-insensitive)")
+    parser.add_argument("--format", type=str.lower,
+                        choices=["text", "json"],
                         default="text", help="Output format")
     parser.add_argument("--version", action="version",
                         version=f"loglens {__version__}")
@@ -392,17 +455,30 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--top must be at least 1")
 
     try:
-        lines = read_inputs(args.files)
+        # read_inputs streams, so an unreadable file may only fail
+        # while analyze() is consuming it; no output is printed
+        # before this completes, so failures stay all-or-nothing.
+        report = analyze(read_inputs(args.files),
+                         top=args.top, level=args.level)
     except OSError as e:
         print(f"loglens: cannot read {e.filename or 'input'}: "
               f"{e.strerror or e}", file=sys.stderr)
         return 2
 
-    report = analyze(lines, top=args.top, level=args.level)
-    if args.format == "json":
-        print(json.dumps(report.to_dict(), indent=2))
-    else:
-        print(format_text(report))
+    try:
+        if args.format == "json":
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(format_text(report))
+    except BrokenPipeError:
+        # e.g. `loglens big.log | head`: exit quietly instead of
+        # dumping a traceback (and a second one at shutdown flush).
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+        return 1
     return 0
 
 

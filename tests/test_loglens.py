@@ -1,10 +1,12 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -228,6 +230,193 @@ class CliTests(unittest.TestCase):
 
     def test_version_is_set(self):
         self.assertRegex(loglens.__version__, r"^\d+\.\d+\.\d+$")
+
+
+class EdgeCaseRegressionTests(unittest.TestCase):
+    """Regressions for bugs found by probing edge cases (0.1.1)."""
+
+    def write_bytes(self, data):
+        f = tempfile.NamedTemporaryFile(
+            "wb", suffix=".log", delete=False)
+        f.write(data)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = loglens.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_bom_first_line_parsed(self):
+        entry = loglens.parse_line(
+            "\ufeff2026-12-20 10:15:00 ERROR bom")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.level, "ERROR")
+        path = self.write_bytes(
+            b"\xef\xbb\xbf2026-12-20 10:15:00 ERROR bom\n")
+        code, out, _ = self.run_cli([path, "--format", "json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["parsed_lines"], 1)
+
+    def test_lowercase_z_and_hour_only_offset_have_timestamp(self):
+        for line in ("2026-12-20T10:15:00z ERROR x",
+                     "2026-12-20T10:15:00+02 ERROR x"):
+            entry = loglens.parse_line(line)
+            self.assertIsNotNone(entry, line)
+            self.assertIsNotNone(entry.timestamp, line)
+            self.assertEqual(entry.timestamp.hour, 10)
+
+    def test_level_with_empty_message_parsed(self):
+        for line in ("2026-12-20 10:15:00 ERROR",
+                     "2026-12-20 10:15:00 [ERROR]",
+                     "2026-12-20 10:15:00 ERROR:"):
+            entry = loglens.parse_line(line)
+            self.assertIsNotNone(entry, line)
+            self.assertEqual(entry.message, "")
+
+    def test_contractions_not_mangled_by_normalize(self):
+        self.assertEqual(
+            loglens.normalize_message(
+                "don't retry, can't connect to db"),
+            "don't retry, can't connect to db")
+        self.assertEqual(
+            loglens.normalize_message(
+                "User O'Brien failed, retry 'later'"),
+            "User O'Brien failed, retry <quoted>")
+        # Real quoted strings still group.
+        self.assertEqual(
+            loglens.normalize_message("User 'alice' login failed"),
+            loglens.normalize_message("User 'bob' login failed"))
+
+    def test_syslog_feb29_keeps_timestamp(self):
+        entry = loglens.parse_line(
+            "Feb 29 10:15:00 host svc: leap day")
+        self.assertIsNotNone(entry.timestamp)
+        self.assertEqual(
+            (entry.timestamp.month, entry.timestamp.day), (2, 29))
+
+    def test_analyze_rejects_bad_top_and_level(self):
+        with self.assertRaises(ValueError):
+            loglens.analyze(SAMPLE, top=0)
+        with self.assertRaises(ValueError):
+            loglens.analyze(SAMPLE, top=-3)
+        with self.assertRaisesRegex(ValueError, "unknown level"):
+            loglens.analyze(SAMPLE, level="BOGUS")
+        with self.assertRaisesRegex(ValueError, "unknown level"):
+            loglens.normalize_level("nope")
+
+    def test_analyze_level_case_and_alias(self):
+        report = loglens.analyze(SAMPLE, level="warning")
+        self.assertEqual(
+            {e["message"] for e in report.top_errors},
+            {"Connection to <ip> failed after <n> retries",
+             "Database unreachable"})
+
+    def test_unicode_separators_inside_message_do_not_split(self):
+        # \u2028 / \x0b / \x85 inside a message are not newlines;
+        # str.splitlines() used to turn this into 6 "lines".
+        path = self.write_bytes(
+            "2026-12-20 10:15:00 ERROR a\u2028b\x0bc\x85d\n"
+            "2026-12-20 10:16:00 INFO ok\n".encode("utf-8"))
+        code, out, _ = self.run_cli([path, "--format", "json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["total_lines"], 2)
+        self.assertEqual(data["parsed_lines"], 2)
+        self.assertEqual(data["unparsed_lines"], 0)
+
+    def test_binary_stdin_json_has_no_lone_surrogates(self):
+        class FakeStdin:
+            buffer = io.BytesIO(
+                b"2026-12-20 10:15:00 ERROR bad \xff byte\n")
+
+        old_stdin = sys.stdin
+        sys.stdin = FakeStdin()
+        try:
+            code, out, _ = self.run_cli(["-", "--format", "json"])
+        finally:
+            sys.stdin = old_stdin
+        self.assertEqual(code, 0)
+        self.assertNotIn("\\udc", out)
+        data = json.loads(out)
+        self.assertIn("\ufffd", data["top_errors"][0]["message"])
+
+    def test_ansi_escapes_stripped_from_text_output(self):
+        path = self.write_bytes(
+            b"2026-12-20 10:15:00 ERROR \x1b[31mRED\x1b[0m\n")
+        code, out, _ = self.run_cli([path])
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("RED", out)
+
+    def test_cli_level_and_format_case_insensitive(self):
+        path = self.write_bytes(
+            b"2026-12-20 10:15:00 ERROR boom\n")
+        for argv in ([path, "--level", "error"],
+                     [path, "--level", "WARNING"],
+                     [path, "--format", "JSON"]):
+            code, _, _ = self.run_cli(argv)
+            self.assertEqual(code, 0, argv)
+
+    def test_cli_top_zero_is_usage_error(self):
+        path = self.write_bytes(b"2026-12-20 10:15:00 INFO x\n")
+        with self.assertRaises(SystemExit) as ctx:
+            self.run_cli([path, "--top", "0"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_empty_file_and_directory_input(self):
+        path = self.write_bytes(b"")
+        code, out, _ = self.run_cli([path, "--format", "json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total_lines"], 0)
+        code, _, err = self.run_cli([tempfile.gettempdir()])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read", err)
+
+    def test_stdin_plus_file_combo(self):
+        path = self.write_bytes(
+            b"2026-12-20 10:15:00 ERROR from file\n")
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO(
+            "2026-12-20 09:00:00 INFO from stdin\n")
+        try:
+            code, out, _ = self.run_cli(
+                ["-", path, "--format", "json"])
+        finally:
+            sys.stdin = old_stdin
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total_lines"], 2)
+
+    def test_read_inputs_streams_and_raises_on_iteration(self):
+        lines = loglens.read_inputs(["/nonexistent/nope.log"])
+        self.assertTrue(hasattr(lines, "__next__"))
+        with self.assertRaises(OSError):
+            list(lines)
+
+    def test_broken_pipe_no_traceback(self):
+        path = self.write_bytes(
+            b"2026-12-20 10:15:00 ERROR boom\n")
+        with mock.patch("builtins.print",
+                        side_effect=BrokenPipeError):
+            code = loglens.main([path])
+        self.assertEqual(code, 1)
+
+    def test_unicode_output_under_c_locale(self):
+        path = self.write_bytes(
+            "2026-12-20 10:15:00 ERROR eroare șțâî\n"
+            .encode("utf-8"))
+        script = os.path.join(
+            os.path.dirname(__file__), "..", "loglens.py")
+        env = dict(os.environ, LC_ALL="C",
+                   PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+        proc = subprocess.run(
+            [sys.executable, script, path],
+            capture_output=True, env=env, timeout=30)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("șțâî", proc.stdout.decode("utf-8"))
 
 
 if __name__ == "__main__":
