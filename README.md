@@ -1,6 +1,10 @@
-# LogLens 🔍
+<p align="center"><img src="docs/banner.svg" alt="LogLens" width="100%"></p>
+
+# LogLens
 
 > Analyze log files from the terminal: what failed, how often, and when.
+
+![stack](https://img.shields.io/badge/python-3.12%2B-0a0f0d?style=flat-square&logo=python&logoColor=ffb000) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square) ![tests](https://github.com/razvanwir/LogLens/actions/workflows/tests.yml/badge.svg?style=flat-square)
 
 LogLens reads log files in common formats, auto-detects the format
 per line, and reports the things you need during an incident: counts
@@ -9,9 +13,6 @@ UUIDs, numbers) normalized away so similar failures group together,
 an hourly timeline, and HTTP status/IP/path breakdowns for access
 logs. Standard library only, no dependencies.
 
-![Python](https://img.shields.io/badge/python-3.12+-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://github.com/razvanwir/LogLens/actions/workflows/tests.yml/badge.svg)
 
 ## Install
 
