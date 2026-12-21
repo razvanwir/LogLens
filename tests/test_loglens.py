@@ -39,14 +39,14 @@ class GenericParserTests(unittest.TestCase):
 
 
 class AccessParserTests(unittest.TestCase):
-    LINE = ('192.168.1.10 - frank [20/Dec/2026:10:15:00 +0200] '
+    LINE = ('192.0.2.10 - frank [20/Dec/2026:10:15:00 +0200] '
             '"GET /index.html HTTP/1.1" 200 1234 '
             '"https://example.com" "Mozilla/5.0"')
 
     def test_combined_access_line(self):
         entry = loglens.parse_line(self.LINE)
         self.assertEqual(entry.source_format, "access")
-        self.assertEqual(entry.ip, "192.168.1.10")
+        self.assertEqual(entry.ip, "192.0.2.10")
         self.assertEqual(entry.method, "GET")
         self.assertEqual(entry.path, "/index.html")
         self.assertEqual(entry.status, 200)
@@ -90,7 +90,7 @@ class NormalizeMessageTests(unittest.TestCase):
         a = loglens.normalize_message(
             "Connection to 10.0.0.5:5432 failed after 3 retries")
         b = loglens.normalize_message(
-            "Connection to 192.168.1.99:5432 failed after 7 retries")
+            "Connection to 192.0.2.99:5432 failed after 7 retries")
         self.assertEqual(a, b)
 
     def test_uuid_and_hex_stripped(self):
@@ -230,6 +230,145 @@ class CliTests(unittest.TestCase):
 
     def test_version_is_set(self):
         self.assertRegex(loglens.__version__, r"^\d+\.\d+\.\d+$")
+
+
+class GrepTests(unittest.TestCase):
+    """--grep TEXT: case-insensitive substring filter (0.1.3)."""
+
+    def write_log(self, lines):
+        f = tempfile.NamedTemporaryFile(
+            "w", suffix=".log", delete=False)
+        f.write("\n".join(lines))
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = loglens.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_filters_before_analysis_case_insensitive(self):
+        for needle in ("connection", "CONNECTION", "CoNnEcTiOn"):
+            report = loglens.analyze(SAMPLE, grep=needle)
+            # Only the two matching lines exist for the report:
+            # counts, levels and timeline cover the subset alone.
+            self.assertEqual(report.total_lines, 2, needle)
+            self.assertEqual(report.parsed_lines, 2, needle)
+            self.assertEqual(report.unparsed_lines, 0, needle)
+            self.assertEqual(report.by_level["ERROR"], 2, needle)
+            self.assertEqual(report.by_level["INFO"], 0, needle)
+            self.assertEqual(report.top_errors[0]["count"], 2, needle)
+            self.assertEqual(
+                report.timeline, {"2026-12-20 10:00": 2}, needle)
+
+    def test_no_match_is_clean_empty_report(self):
+        report = loglens.analyze(SAMPLE, grep="no-such-text-xyz")
+        self.assertEqual(report.total_lines, 0)
+        self.assertEqual(report.parsed_lines, 0)
+        self.assertEqual(report.unparsed_lines, 0)
+        self.assertEqual(
+            [report.by_level[level] for level in loglens.LEVELS],
+            [0, 0, 0, 0, 0])
+        self.assertEqual(report.top_errors, [])
+        self.assertEqual(report.timeline, {})
+        self.assertEqual(report.top_ips, [])
+        self.assertEqual(report.top_paths, [])
+        self.assertEqual(report.server_errors, 0)
+        text = loglens.format_text(report)
+        self.assertIn("Lines: 0 (parsed 0, unparsed 0)", text)
+        self.assertNotIn("Top errors", text)
+        data = report.to_dict()
+        self.assertEqual(data["total_lines"], 0)
+        self.assertEqual(data["access"]["status_codes"], {})
+
+    def test_grep_is_substring_not_regex(self):
+        # "." is literal: "connection.to" must not match
+        # "Connection to ...", while the literal IP text does.
+        self.assertEqual(
+            loglens.analyze(SAMPLE, grep="connection.to").total_lines,
+            0)
+        report = loglens.analyze(SAMPLE, grep="10.0.0.5")
+        self.assertEqual(report.total_lines, 1)
+        self.assertIn("10.0.0.5", report.top_errors[0]["example"])
+
+    def test_grep_matches_unparsed_lines_too(self):
+        # The filter runs before parsing, so an unparsed line that
+        # contains the text is counted (as unparsed), not dropped.
+        report = loglens.analyze(SAMPLE, grep="not a log")
+        self.assertEqual(report.total_lines, 1)
+        self.assertEqual(report.parsed_lines, 0)
+        self.assertEqual(report.unparsed_lines, 1)
+
+    def test_grep_combines_with_level(self):
+        report = loglens.analyze(
+            SAMPLE, grep="connection", level="CRITICAL")
+        # Grep subset is the whole input for the counts...
+        self.assertEqual(report.total_lines, 2)
+        self.assertEqual(report.by_level["ERROR"], 2)
+        # ...and --level still gates the breakdowns within it.
+        self.assertEqual(report.top_errors, [])
+        self.assertEqual(report.timeline, {})
+        report = loglens.analyze(
+            SAMPLE, grep="database", level="ERROR")
+        self.assertEqual(report.total_lines, 1)
+        self.assertEqual(report.by_level["CRITICAL"], 1)
+        self.assertEqual(
+            report.top_errors[0]["message"], "Database unreachable")
+
+    def test_grep_on_access_logs(self):
+        lines = [
+            '192.0.2.1 - - [20/Dec/2026:10:00:00 +0200] "GET / HTTP/1.1" 200 100 "-" "ua"',
+            '192.0.2.2 - - [20/Dec/2026:10:02:00 +0200] "POST /login HTTP/1.1" 500 0 "-" "ua"',
+        ]
+        report = loglens.analyze(lines, grep="/LOGIN")
+        self.assertEqual(report.total_lines, 1)
+        self.assertEqual(report.status_codes[500], 1)
+        self.assertEqual(report.server_errors, 1)
+        self.assertEqual(report.top_ips,
+                         [{"ip": "192.0.2.2", "count": 1}])
+        self.assertEqual(report.top_paths,
+                         [{"path": "/login", "count": 1}])
+
+    def test_empty_grep_matches_everything(self):
+        # "" is a substring of every line; blank lines stay skipped.
+        report = loglens.analyze(SAMPLE, grep="")
+        self.assertEqual(report.total_lines, 6)
+        self.assertEqual(report.parsed_lines, 5)
+
+    def test_cli_grep_with_json(self):
+        path = self.write_log(SAMPLE)
+        code, out, _ = self.run_cli(
+            [path, "--grep", "DISK", "--format", "json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["total_lines"], 1)
+        self.assertEqual(data["by_level"]["WARN"], 1)
+        self.assertEqual(data["by_level"]["ERROR"], 0)
+
+    def test_cli_grep_level_and_json_combined(self):
+        path = self.write_log(SAMPLE)
+        code, out, _ = self.run_cli(
+            [path, "--grep", "connection", "--level", "error",
+             "--format", "json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["total_lines"], 2)
+        self.assertEqual(data["top_errors"][0]["count"], 2)
+
+    def test_cli_grep_no_match_text_and_json_exit_zero(self):
+        path = self.write_log(SAMPLE)
+        code, out, err = self.run_cli([path, "--grep", "zzz-nothing"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("Lines: 0 (parsed 0, unparsed 0)", out)
+        self.assertIn("By level:", out)
+        self.assertNotIn("Top errors", out)
+        code, out, _ = self.run_cli(
+            [path, "--grep", "zzz-nothing", "--format", "json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total_lines"], 0)
 
 
 class FakeTty(io.StringIO):

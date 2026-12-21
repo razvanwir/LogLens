@@ -38,7 +38,7 @@ nothing are counted as unparsed, never crashed on.
 |--------|---------|
 | Generic timestamp + level | `2026-12-20 10:15:00 ERROR Database connection failed` |
 | ISO 8601, bracketed level | `2026-12-20T10:15:00.123+02:00 [WARN] Disk almost full` |
-| Apache/Nginx access (combined) | `192.168.1.10 - frank [20/Dec/2026:10:15:00 +0200] "GET / HTTP/1.1" 200 1234 "-" "Mozilla/5.0"` |
+| Apache/Nginx access (combined) | `192.0.2.10 - frank [20/Dec/2026:10:15:00 +0200] "GET / HTTP/1.1" 200 1234 "-" "Mozilla/5.0"` |
 | Syslog | `Dec 20 10:15:00 webserver sshd[1234]: Accepted password for razvan` |
 
 Level aliases are normalized: `WARNING` → `WARN`, `FATAL`/`CRIT` →
@@ -55,6 +55,8 @@ loglens app.log access.log       # several files at once
 cat app.log | loglens -          # read stdin
 loglens app.log --top 5          # top 5 errors/IPs/paths
 loglens app.log --level ERROR    # breakdowns for ERROR and above
+loglens app.log --grep timeout   # only lines containing "timeout"
+loglens app.log --grep db --level ERROR --format json  # filters combine
 loglens app.log --format json    # machine-readable output
 loglens app.log --no-banner      # hide the interactive banner
 ```
@@ -69,7 +71,7 @@ $ loglens sample.log
  / /___/ /_/ / /_/ / /___/  __/ / / (__  )
 /_____/\____/\__, /_____/\___/_/ /_/____/
             /____/
-  log file analyzer  |  v0.1.2
+  log file analyzer  |  v0.1.3
 
 ── Summary ─────────────────────────────────────────────────────
   lines    11   parsed 10   unparsed 1
@@ -99,8 +101,8 @@ $ loglens sample.log
     5xx total: 1
 
 ── Top IPs ─────────────────────────────────────────────────────
-  2  192.168.1.10
-  1  192.168.1.11
+  2  192.0.2.10
+  1  192.0.2.11
 
 ── Top paths ───────────────────────────────────────────────────
   1  /index.html
@@ -127,6 +129,7 @@ nearly identical lines.
 | `FILE...` | Log file(s) to analyze; `-` reads stdin | (required) |
 | `--top N` | Top errors/IPs/paths to show | `10` |
 | `--level LEVEL` | Breakdowns only for this level and above (`DEBUG`…`CRITICAL`, case-insensitive, aliases like `WARNING` ok) | all |
+| `--grep TEXT` | Analyze only lines containing `TEXT` (case-insensitive substring, not a regex; applied before parsing, so all counts cover just the matching lines; no match = clean empty report) | off |
 | `--format` | `text` or `json` | `text` |
 | `--no-banner` | Hide the ASCII banner on interactive runs (already suppressed when piped, with `--format json`, or when `NO_COLOR` is set) | off |
 | `--version` | Print version and exit | — |
@@ -142,8 +145,9 @@ python -m unittest discover -s tests -v
 ```
 
 Tests cover the three parsers, message normalization/grouping,
-statistics, the level filter, and the CLI (text/JSON output, stdin,
-multiple files, missing file). CI runs them on Python 3.12 and 3.13.
+statistics, the level and `--grep` filters, and the CLI (text/JSON
+output, stdin, multiple files, missing file). CI runs them on
+Python 3.12 and 3.13.
 
 ## License
 

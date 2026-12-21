@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 # Hand-drawn slant lettering. Pure ASCII on purpose: it renders the
 # same in every terminal/font, no emoji, no color needed to read it.
@@ -64,7 +64,7 @@ _GENERIC_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 192.168.1.10 - frank [20/Dec/2026:10:15:00 +0200] "GET /index HTTP/1.1" 200 1234 "ref" "ua"
+# 192.0.2.10 - frank [20/Dec/2026:10:15:00 +0200] "GET /index HTTP/1.1" 200 1234 "ref" "ua"
 _ACCESS_RE = re.compile(
     r'^(?P<ip>\S+) \S+ \S+ '
     r'\[(?P<ts>\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\] '
@@ -269,12 +269,20 @@ def parse_line(line: str) -> Entry | None:
     return None
 
 
-def analyze(lines, top: int = 10, level: str | None = None) -> Report:
+def analyze(lines, top: int = 10, level: str | None = None,
+            grep: str | None = None) -> Report:
     """Analyze an iterable of log lines into a Report.
+
+    With `grep` set, only lines containing that text (a plain
+    substring match, case-insensitive -- not a regex) are analyzed
+    at all: the filter runs before parsing, so every count in the
+    report covers just the matching lines, and a filter that
+    matches nothing yields a clean empty report.
 
     With `level` set, only entries at that level (or above, by
     severity) contribute to the error/timeline/access breakdowns;
-    line and level counts always cover the whole input.
+    line and level counts always cover the whole (grep-filtered)
+    input.
     """
     if top < 1:
         raise ValueError("top must be at least 1")
@@ -283,6 +291,9 @@ def analyze(lines, top: int = 10, level: str | None = None) -> Report:
     # instead of a cryptic tuple.index error.
     min_severity = (
         LEVELS.index(normalize_level(level)) if level else 0)
+    # casefold (not lower) so non-ASCII text matches the way a
+    # reader would expect, e.g. "STRASSE" vs "straße".
+    needle = grep.casefold() if grep is not None else None
 
     report = Report()
     error_groups: Counter = Counter()
@@ -292,6 +303,8 @@ def analyze(lines, top: int = 10, level: str | None = None) -> Report:
     paths: Counter = Counter()
 
     for line in lines:
+        if needle is not None and needle not in line.casefold():
+            continue
         if not line.strip():
             continue
         report.total_lines += 1
@@ -663,6 +676,11 @@ def main(argv: list[str] | None = None) -> int:
                         default=None,
                         help="Only count entries at this level or above "
                              "in the breakdowns (case-insensitive)")
+    parser.add_argument("--grep", metavar="TEXT", default=None,
+                        help="Only analyze lines containing TEXT "
+                             "(case-insensitive substring, applied "
+                             "before parsing; combines with --level "
+                             "and --format)")
     parser.add_argument("--format", type=str.lower,
                         choices=["text", "json"],
                         default="text", help="Output format")
@@ -683,7 +701,8 @@ def main(argv: list[str] | None = None) -> int:
         # while analyze() is consuming it; no output is printed
         # before this completes, so failures stay all-or-nothing.
         report = analyze(read_inputs(args.files),
-                         top=args.top, level=args.level)
+                         top=args.top, level=args.level,
+                         grep=args.grep)
     except OSError as e:
         print(f"loglens: cannot read {e.filename or 'input'}: "
               f"{e.strerror or e}", file=sys.stderr)
