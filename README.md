@@ -59,6 +59,7 @@ loglens app.log --grep timeout   # only lines containing "timeout"
 loglens app.log --grep db --level ERROR --format json  # filters combine
 loglens app.log --format json    # machine-readable output
 loglens app.log --no-banner      # hide the interactive banner
+loglens app.log --no-color       # no colour/banner, even on a terminal
 ```
 
 ### Example output
@@ -71,7 +72,7 @@ $ loglens sample.log
  / /___/ /_/ / /_/ / /___/  __/ / / (__  )
 /_____/\____/\__, /_____/\___/_/ /_/____/
             /____/
-  log file analyzer  |  v0.1.3
+  log file analyzer  |  v0.2.0
 
 ── Summary ─────────────────────────────────────────────────────
   lines    11   parsed 10   unparsed 1
@@ -114,7 +115,10 @@ On an interactive terminal the report is colorized (levels and HTTP
 statuses) under the ASCII banner above. Piped or redirected output,
 `--format json`, and runs with `NO_COLOR` set stay plain — no banner,
 no color — so scripts see stable text; `--no-banner` hides just the
-banner interactively.
+banner interactively, and `--no-color` is the per-run equivalent of
+`NO_COLOR` (no colour, no banner) for terminals or log captures where
+setting an environment variable is awkward. The aligned report itself
+stays readable either way.
 
 Note how the two database connection failures, to different hosts
 with different retry counts, group into one line. That normalization
@@ -132,6 +136,7 @@ nearly identical lines.
 | `--grep TEXT` | Analyze only lines containing `TEXT` (case-insensitive substring, not a regex; applied before parsing, so all counts cover just the matching lines; no match = clean empty report) | off |
 | `--format` | `text` or `json` | `text` |
 | `--no-banner` | Hide the ASCII banner on interactive runs (already suppressed when piped, with `--format json`, or when `NO_COLOR` is set) | off |
+| `--no-color` | Never colorize output or show the banner, even on a terminal (per-run equivalent of `NO_COLOR`) | off |
 | `--version` | Print version and exit | — |
 
 Exit code is `2` with a clear message if a file cannot be read.

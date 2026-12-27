@@ -12,6 +12,7 @@ Standard library only. Run `loglens --help` to get started.
 """
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 # Hand-drawn slant lettering. Pure ASCII on purpose: it renders the
 # same in every terminal/font, no emoji, no color needed to read it.
@@ -34,6 +35,7 @@ BANNER = r"""    __                 __
             /____/"""
 
 LEVELS = ("DEBUG", "INFO", "WARN", "ERROR", "CRITICAL")
+_SEVERITY = {level: i for i, level in enumerate(LEVELS)}
 
 _LEVEL_ALIASES = {
     "DEBUG": "DEBUG",
@@ -166,12 +168,17 @@ def normalize_level(raw: str) -> str:
         ) from None
 
 
+@functools.lru_cache(maxsize=8192)
 def normalize_message(message: str) -> str:
     """Strip volatile parts so similar errors group together.
 
     IPs, UUIDs, hex ids, quoted strings and numbers are replaced with
-    placeholders: "Connection to 10.0.0.5:5432 failed after 3 retries"
+    placeholders: "Connection to 192.0.2.5:5432 failed after 3 retries"
     and the same line for another host become one group.
+
+    Cached (bounded): during an incident the same failure repeats
+    thousands of times, and each uncached call runs six regex
+    substitutions. Identical messages skip straight to the result.
     """
     text = _UUID_RE.sub("<uuid>", message)
     text = _IPV4_RE.sub("<ip>", text)
@@ -290,7 +297,7 @@ def analyze(lines, top: int = 10, level: str | None = None,
     # matching the CLI; reject anything else with a clear message
     # instead of a cryptic tuple.index error.
     min_severity = (
-        LEVELS.index(normalize_level(level)) if level else 0)
+        _SEVERITY[normalize_level(level)] if level else 0)
     # casefold (not lower) so non-ASCII text matches the way a
     # reader would expect, e.g. "STRASSE" vs "straße".
     needle = grep.casefold() if grep is not None else None
@@ -317,7 +324,7 @@ def analyze(lines, top: int = 10, level: str | None = None,
         if entry.level:
             report.by_level[entry.level] += 1
 
-        severity = LEVELS.index(entry.level) if entry.level else 0
+        severity = _SEVERITY.get(entry.level, 0) if entry.level else 0
         if severity < min_severity:
             continue
 
@@ -384,16 +391,16 @@ def _is_tty(stream) -> bool:
 
 
 def should_show_banner(stream=None, *, no_banner: bool = False,
-                       quiet: bool = False,
+                       quiet: bool = False, no_color: bool = False,
                        output_format: str = "text",
                        environ=None) -> bool:
     """Banner only for interactive text runs.
 
-    Suppressed when stdout is piped/redirected, with --no-banner
-    (or a hypothetical --quiet), for --format json, and whenever
-    NO_COLOR is set (to any value, including empty).
+    Suppressed when stdout is piped/redirected, with --no-banner,
+    --no-color (or a hypothetical --quiet), for --format json, and
+    whenever NO_COLOR is set (to any value, including empty).
     """
-    if no_banner or quiet or output_format != "text":
+    if no_banner or quiet or no_color or output_format != "text":
         return False
     env = os.environ if environ is None else environ
     if "NO_COLOR" in env:
@@ -402,9 +409,9 @@ def should_show_banner(stream=None, *, no_banner: bool = False,
 
 
 def should_use_color(stream=None, *, output_format: str = "text",
-                     environ=None) -> bool:
-    """Color only on a TTY, for text output, with NO_COLOR unset."""
-    if output_format != "text":
+                     environ=None, no_color: bool = False) -> bool:
+    """Color only on a TTY, for text output, NO_COLOR/--no-color off."""
+    if no_color or output_format != "text":
         return False
     env = os.environ if environ is None else environ
     if "NO_COLOR" in env:
@@ -684,6 +691,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", type=str.lower,
                         choices=["text", "json"],
                         default="text", help="Output format")
+    parser.add_argument("--no-color", action="store_true",
+                        help="Never colorize output or show the banner, "
+                             "even on a terminal (same effect as "
+                             "setting NO_COLOR, without the env var)")
     parser.add_argument("--no-banner", action="store_true",
                         help="Don't show the ASCII banner on "
                              "interactive runs (it is already "
@@ -708,7 +719,8 @@ def main(argv: list[str] | None = None) -> int:
               f"{e.strerror or e}", file=sys.stderr)
         return 2
 
-    use_color = should_use_color(output_format=args.format)
+    use_color = should_use_color(output_format=args.format,
+                                 no_color=args.no_color)
     if use_color:
         _enable_windows_ansi()
     try:
@@ -716,6 +728,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report.to_dict(), indent=2))
         else:
             if should_show_banner(no_banner=args.no_banner,
+                                  no_color=args.no_color,
                                   output_format=args.format):
                 print(render_banner(color=use_color))
                 print()

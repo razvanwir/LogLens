@@ -696,5 +696,60 @@ class EdgeCaseRegressionTests(unittest.TestCase):
         self.assertIn("șțâî", proc.stdout.decode("utf-8"))
 
 
+
+class NoColorFlagTests(unittest.TestCase):
+    def test_no_color_suppresses_banner_and_color_on_tty(self):
+        tty = FakeTty()
+        self.assertFalse(loglens.should_show_banner(
+            tty, no_color=True, environ={}))
+        self.assertFalse(loglens.should_use_color(
+            tty, no_color=True, environ={}))
+        # Without the flag the same TTY still gets both.
+        self.assertTrue(loglens.should_show_banner(tty, environ={}))
+        self.assertTrue(loglens.should_use_color(tty, environ={}))
+
+    def test_cli_no_color_on_tty(self):
+        f = tempfile.NamedTemporaryFile(
+            "w", suffix=".log", delete=False)
+        f.write("2026-12-20 10:15:00 ERROR boom\n")
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        out, err = FakeTty(), io.StringIO()
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k != "NO_COLOR"}
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = loglens.main([f.name, "--no-color"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b[", out.getvalue())
+        self.assertNotIn("log file analyzer", out.getvalue())
+        self.assertIn("By level", out.getvalue())
+
+
+class NormalizeCacheTests(unittest.TestCase):
+    def test_repeated_message_is_cached(self):
+        loglens.normalize_message.cache_clear()
+        msg = "Connection to 192.0.2.5:5432 failed after 3 retries"
+        first = loglens.normalize_message(msg)
+        second = loglens.normalize_message(msg)
+        self.assertEqual(first, second)
+        self.assertEqual(first,
+                         "Connection to <ip> failed after <n> retries")
+        info = loglens.normalize_message.cache_info()
+        self.assertEqual(info.misses, 1)
+        self.assertEqual(info.hits, 1)
+
+    def test_cache_does_not_change_grouping(self):
+        lines = [
+            "2026-12-20 10:15:00 ERROR Connection to 192.0.2.5 failed",
+            "2026-12-20 10:16:00 ERROR Connection to 192.0.2.5 failed",
+            "2026-12-20 10:17:00 ERROR Connection to 192.0.2.9 failed",
+        ]
+        report = loglens.analyze(lines)
+        self.assertEqual(report.top_errors[0]["count"], 3)
+        self.assertEqual(report.top_errors[0]["message"],
+                         "Connection to <ip> failed")
+
+
 if __name__ == "__main__":
     unittest.main()
