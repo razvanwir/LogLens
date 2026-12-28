@@ -66,7 +66,7 @@ class SyslogParserTests(unittest.TestCase):
     def test_syslog_line(self):
         entry = loglens.parse_line(
             "Dec 20 10:15:00 webserver sshd[1234]: "
-            "Accepted password for razvan")
+            "Accepted password for operator")
         self.assertEqual(entry.source_format, "syslog")
         self.assertEqual(entry.service, "sshd")
         self.assertEqual(entry.level, "INFO")
@@ -753,3 +753,34 @@ class NormalizeCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """Regressions from the 2026-12-28 audit."""
+
+    def test_syslog_level_word_inside_message_is_not_a_level(self):
+        entry = loglens.parse_line(
+            "Dec 20 10:15:00 webserver sshd[1234]: "
+            "Accepted password for error-handler")
+        self.assertEqual(entry.level, "INFO")
+
+    def test_syslog_level_at_message_start_still_counts(self):
+        entry = loglens.parse_line(
+            "Dec 20 10:15:00 webserver app[1]: ERROR: disk full")
+        self.assertEqual(entry.level, "ERROR")
+
+    def test_impossible_generic_date_is_unparsed(self):
+        self.assertIsNone(loglens.parse_line(
+            "2026-13-45 10:15:00 ERROR bad date"))
+
+    def test_invalid_http_status_is_unparsed(self):
+        self.assertIsNone(loglens.parse_line(
+            '192.0.2.10 - - [20/Dec/2026:10:15:00 +0200] '
+            '"GET / HTTP/1.1" 999 123'))
+
+    def test_timeline_buckets_aware_timestamps_in_utc(self):
+        report = loglens.analyze([
+            "2026-12-20T10:15:00+02:00 [ERROR] a",
+            "2026-12-20T08:15:00Z [ERROR] b",
+        ])
+        self.assertEqual(report.timeline, {"2026-12-20 08:00": 2})

@@ -4,7 +4,7 @@
 
 > Analyze log files from the terminal: what failed, how often, and when.
 
-![stack](https://img.shields.io/badge/python-3.12%2B-0a0f0d?style=flat-square&logo=python&logoColor=ffb000) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square) ![tests](https://github.com/razvanwir/LogLens/actions/workflows/tests.yml/badge.svg?style=flat-square)
+![stack](https://img.shields.io/badge/python-3.12%2B-0a0f0d?style=flat-square&logo=python&logoColor=ffb000) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square)
 
 LogLens reads log files in common formats, auto-detects the format
 per line, and reports the things you need during an incident: counts
@@ -12,7 +12,6 @@ by severity, the most repeated errors with volatile parts (IPs,
 UUIDs, numbers) normalized away so similar failures group together,
 an hourly timeline, and HTTP status/IP/path breakdowns for access
 logs. Standard library only, no dependencies.
-
 
 ## Install
 
@@ -39,13 +38,19 @@ nothing are counted as unparsed, never crashed on.
 | Generic timestamp + level | `2026-12-20 10:15:00 ERROR Database connection failed` |
 | ISO 8601, bracketed level | `2026-12-20T10:15:00.123+02:00 [WARN] Disk almost full` |
 | Apache/Nginx access (combined) | `192.0.2.10 - frank [20/Dec/2026:10:15:00 +0200] "GET / HTTP/1.1" 200 1234 "-" "Mozilla/5.0"` |
-| Syslog | `Dec 20 10:15:00 webserver sshd[1234]: Accepted password for razvan` |
+| Syslog | `Dec 20 10:15:00 webserver sshd[1234]: Accepted password for operator` |
 
 Level aliases are normalized: `WARNING` → `WARN`, `FATAL`/`CRIT` →
 `CRITICAL`, and so on. For access logs, 5xx counts as `ERROR` and
-4xx as `WARN`. Syslog lines without a level keyword count as `INFO`;
-syslog timestamps have no year, so the current year is assumed for
-the timeline.
+4xx as `WARN`. Syslog lines count as `INFO` unless the message
+itself starts with a level keyword (`ERROR: disk full`), so a user
+named `error-handler` does not become an error. Syslog timestamps
+have no year, so the current year is assumed for the timeline.
+Timestamps that carry a timezone are bucketed in UTC in the hourly
+timeline, so the same instant written with two offsets lands in
+one hour; naive timestamps are bucketed as written. Lines with an
+impossible date or an HTTP status outside 100–599 count as
+unparsed, not as data.
 
 ## Usage
 
@@ -72,7 +77,7 @@ $ loglens sample.log
  / /___/ /_/ / /_/ / /___/  __/ / / (__  )
 /_____/\____/\__, /_____/\___/_/ /_/____/
             /____/
-  log file analyzer  |  v0.2.0
+  log file analyzer  |  v0.2.1
 
 ── Summary ─────────────────────────────────────────────────────
   lines    11   parsed 10   unparsed 1
@@ -88,8 +93,8 @@ $ loglens sample.log
 ── Top errors (normalized) ─────────────────────────────────────
   2  Connection to <ip> failed after <n> retries
   1  Request <uuid> timed out
-  1  ERROR disk failure on sda
   1  POST /login <n>
+  1  ERROR disk failure on sda
 
 ── Timeline (per hour) ─────────────────────────────────────────
   2026-12-20 09:00  4  ████████████████████
@@ -151,8 +156,20 @@ python -m unittest discover -s tests -v
 
 Tests cover the three parsers, message normalization/grouping,
 statistics, the level and `--grep` filters, and the CLI (text/JSON
-output, stdin, multiple files, missing file). CI runs them on
-Python 3.12 and 3.13.
+output, stdin, multiple files, missing file). A GitHub Actions
+workflow is included (Python 3.12/3.13 on Linux); run the suite
+locally as above for a result you can see.
+
+## Limits
+
+- Plain text logs only: no `.gz`/`.zip` input (pipe through
+  `zcat file.gz | loglens -`), no JSON-lines format, no follow/tail
+  mode.
+- Exit code is `0` for a completed report even when errors were
+  found, `2` when an input cannot be read. It is a report, not a
+  monitor; check the JSON if a script needs a verdict.
+- Distinct errors/IPs/paths are counted in memory, so a log with
+  millions of distinct values uses memory to match.
 
 ## License
 

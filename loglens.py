@@ -21,9 +21,9 @@ import sys
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # Hand-drawn slant lettering. Pure ASCII on purpose: it renders the
 # same in every terminal/font, no emoji, no color needed to read it.
@@ -83,9 +83,12 @@ _SYSLOG_RE = re.compile(
     r"(?P<message>.*)$"
 )
 
-# Level keyword anywhere early in a syslog message.
+# Level keyword at the start of a syslog message only. Searching the
+# whole message flagged "Accepted password for error-handler" as an
+# ERROR, which inflates exactly the counts this tool exists for.
 _SYSLOG_LEVEL_RE = re.compile(
-    r"\b(DEBUG|INFO|WARN|WARNING|ERROR|ERR|CRITICAL|CRIT|FATAL)\b",
+    r"^\[?(DEBUG|INFO|WARN|WARNING|ERROR|ERR|CRITICAL|CRIT|FATAL)"
+    r"\]?(?:[:\s-]|$)",
     re.IGNORECASE,
 )
 
@@ -222,8 +225,10 @@ def parse_line(line: str) -> Entry | None:
         try:
             ts = datetime.strptime(match["ts"], "%d/%b/%Y:%H:%M:%S %z")
         except ValueError:
-            ts = None
+            return None  # impossible date: not a real access line
         status = int(match["status"])
+        if not 100 <= status <= 599:
+            return None  # e.g. 999 is not an HTTP status
         return Entry(
             timestamp=ts,
             level="ERROR" if status >= 500 else
@@ -238,8 +243,11 @@ def parse_line(line: str) -> Entry | None:
 
     match = _GENERIC_RE.match(text)
     if match:
+        timestamp = _parse_generic_timestamp(match["ts"])
+        if timestamp is None:
+            return None  # e.g. 2026-13-45: shaped like a log line, is not
         return Entry(
-            timestamp=_parse_generic_timestamp(match["ts"]),
+            timestamp=timestamp,
             level=normalize_level(match["level"]),
             message=(match["message"] or "").strip(),
             source_format="generic",
@@ -334,7 +342,13 @@ def analyze(lines, top: int = 10, level: str | None = None,
             error_examples.setdefault(key, entry.message)
 
         if entry.timestamp is not None:
-            hour = entry.timestamp.strftime("%Y-%m-%d %H:00")
+            # Aware timestamps bucket in UTC, so the same instant
+            # written with two offsets lands in one hour. Naive
+            # timestamps bucket as written (no zone to convert from).
+            stamp = entry.timestamp
+            if stamp.tzinfo is not None:
+                stamp = stamp.astimezone(timezone.utc)
+            hour = stamp.strftime("%Y-%m-%d %H:00")
             timeline[hour] += 1
 
         if entry.source_format == "access":
