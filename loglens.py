@@ -13,17 +13,20 @@ Standard library only. Run `loglens --help` to get started.
 
 import argparse
 import functools
+import gzip
+import io
 import json
 import os
 import re
 import shutil
 import sys
+import zlib
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 # Hand-drawn slant lettering. Pure ASCII on purpose: it renders the
 # same in every terminal/font, no emoji, no color needed to read it.
@@ -635,6 +638,21 @@ def format_text(report: Report, *, color: bool = False,
                               unicode_ok=unicode_ok, width=width)
 
 
+def _gzip_error(path: str, detail: str) -> OSError:
+    """Unreadable-input error for a bad gzip file.
+
+    filename/strerror are both set so the CLI prints the same
+    "cannot read <path>: <reason>" shape as for a missing file
+    (with only filename set, str(OSError) degrades to
+    "[Errno None] None: '<path>'").
+    """
+    message = f"invalid or truncated gzip file: {detail}"
+    error = OSError(message)
+    error.filename = path
+    error.strerror = message
+    return error
+
+
 def read_inputs(paths: list[str]) -> Iterator[str]:
     """Yield input lines one at a time. '-' means stdin.
 
@@ -645,8 +663,15 @@ def read_inputs(paths: list[str]) -> Iterator[str]:
     real newlines split lines (str.splitlines() would also split
     on \\x0b, \\x85, \\u2028 etc. inside messages).
 
-    Raises OSError for unreadable files, possibly mid-iteration,
-    so the CLI can report it.
+    Gzip files are decompressed transparently, still streaming.
+    Detection is by ".gz" extension (case-insensitive) or by the
+    gzip magic bytes, so a renamed rotated log still works, while
+    a ".gz" file that is not valid gzip is an error rather than
+    being parsed as text. Stdin is always read as plain text.
+
+    Raises OSError for unreadable files (including corrupt or
+    truncated gzip input), possibly mid-iteration, so the CLI
+    can report it.
     """
     for path in paths:
         if path == "-":
@@ -657,9 +682,38 @@ def read_inputs(paths: list[str]) -> Iterator[str]:
             else:  # e.g. StringIO in tests / embedded use
                 yield from sys.stdin
         else:
-            with open(path, encoding="utf-8",
-                      errors="replace") as handle:
-                yield from handle
+            with open(path, "rb") as raw:
+                # peek() does not advance the position, so the
+                # plain path below reads the file exactly as
+                # before; it may return fewer than 2 bytes only
+                # at end of file (or on a slow pipe, where the
+                # extension check still covers named .gz files).
+                head = raw.peek(2)[:2]
+                is_gzip = (path.lower().endswith(".gz")
+                           or head == b"\x1f\x8b")
+                if is_gzip and not head:
+                    # A zero-byte .gz has no gzip stream at all
+                    # (a valid gzip of an empty log is ~20 bytes
+                    # and reads as an empty report, as it should).
+                    raise _gzip_error(path, "file is empty")
+                source = (gzip.GzipFile(fileobj=raw)
+                          if is_gzip else raw)
+                with io.TextIOWrapper(
+                        source, encoding="utf-8",
+                        errors="replace") as handle:
+                    if not is_gzip:
+                        yield from handle
+                    else:
+                        try:
+                            yield from handle
+                        except (EOFError, zlib.error,
+                                gzip.BadGzipFile) as e:
+                            # Truncated/corrupt gzip: report it
+                            # like any other unreadable input
+                            # (clean message, exit 2), never as
+                            # a traceback.
+                            raise _gzip_error(
+                                path, str(e)) from None
 
 
 def _level_arg(raw: str) -> str:
@@ -689,7 +743,8 @@ def main(argv: list[str] | None = None) -> int:
                     "Formats are auto-detected per line.",
     )
     parser.add_argument("files", nargs="+", metavar="FILE",
-                        help="Log file(s) to analyze; '-' reads stdin")
+                        help="Log file(s) to analyze ('.gz' files "
+                             "are decompressed); '-' reads stdin")
     parser.add_argument("--top", type=int, default=10,
                         help="How many top errors/IPs/paths to show "
                              "(default 10)")

@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 import os
@@ -369,6 +370,114 @@ class GrepTests(unittest.TestCase):
             [path, "--grep", "zzz-nothing", "--format", "json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["total_lines"], 0)
+
+
+class GzipInputTests(unittest.TestCase):
+    """Direct .gz input, decompressed transparently (0.3.0)."""
+
+    def write_bytes(self, data, suffix):
+        f = tempfile.NamedTemporaryFile(
+            "wb", suffix=suffix, delete=False)
+        f.write(data)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = loglens.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_gz_analyzed_identically_to_plain(self):
+        text = "\n".join(SAMPLE) + "\n"
+        plain = self.write_bytes(text.encode("utf-8"), ".log")
+        packed = self.write_bytes(
+            gzip.compress(text.encode("utf-8")), ".log.gz")
+        code_plain, out_plain, _ = self.run_cli(
+            [plain, "--format", "json"])
+        code_gz, out_gz, err_gz = self.run_cli(
+            [packed, "--format", "json"])
+        self.assertEqual(code_plain, 0)
+        self.assertEqual(code_gz, 0)
+        self.assertEqual(err_gz, "")
+        self.assertEqual(json.loads(out_gz), json.loads(out_plain))
+        self.assertEqual(json.loads(out_gz)["total_lines"], 6)
+        # Text output is identical too, not just the JSON.
+        self.assertEqual(self.run_cli([packed])[1],
+                         self.run_cli([plain])[1])
+
+    def test_gz_detected_by_magic_and_uppercase_extension(self):
+        text = "\n".join(SAMPLE) + "\n"
+        blob = gzip.compress(text.encode("utf-8"))
+        for suffix in (".log", ".LOG.GZ"):
+            path = self.write_bytes(blob, suffix)
+            code, out, _ = self.run_cli([path, "--format", "json"])
+            self.assertEqual(code, 0, suffix)
+            self.assertEqual(json.loads(out)["parsed_lines"], 5,
+                             suffix)
+
+    def test_plain_and_gz_files_mix(self):
+        text = "\n".join(SAMPLE) + "\n"
+        plain = self.write_bytes(text.encode("utf-8"), ".log")
+        packed = self.write_bytes(
+            gzip.compress(text.encode("utf-8")), ".log.gz")
+        code, out, _ = self.run_cli(
+            [plain, packed, "--format", "json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total_lines"], 12)
+
+    def test_corrupt_gz_is_clean_error_exit_2(self):
+        text = ("\n".join(SAMPLE) + "\n").encode("utf-8")
+        blob = gzip.compress(text)
+        cases = {
+            "truncated": blob[:len(blob) // 2],
+            "not gzip at all": text,
+            "empty": b"",
+            "bad crc": blob[:-8] + b"\x00\x00\x00\x00" + blob[-4:],
+        }
+        for name, data in cases.items():
+            path = self.write_bytes(data, ".log.gz")
+            code, out, err = self.run_cli([path, "--format", "json"])
+            self.assertEqual(code, 2, name)
+            self.assertEqual(out, "", name)
+            self.assertIn("cannot read", err, name)
+            self.assertIn(path, err, name)
+            self.assertIn("invalid or truncated gzip file", err,
+                          name)
+            self.assertNotIn("Traceback", err, name)
+            self.assertNotIn("Errno", err, name)
+
+    def test_valid_gz_of_empty_log_is_empty_report(self):
+        path = self.write_bytes(gzip.compress(b""), ".log.gz")
+        code, out, _ = self.run_cli([path, "--format", "json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total_lines"], 0)
+
+    def test_plain_input_unchanged(self):
+        text = "\n".join(SAMPLE) + "\n"
+        plain = self.write_bytes(text.encode("utf-8"), ".log")
+        code, out, err = self.run_cli([plain, "--format", "json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(json.loads(out)["total_lines"], 6)
+        self.assertEqual(json.loads(out)["parsed_lines"], 5)
+
+    def test_stdin_is_not_decompressed(self):
+        # Stdin stays plain text: gzip bytes piped in are not
+        # decompressed, they just do not parse as log lines.
+        class FakeStdin:
+            buffer = io.BytesIO(gzip.compress(
+                ("\n".join(SAMPLE) + "\n").encode("utf-8")))
+
+        old_stdin = sys.stdin
+        sys.stdin = FakeStdin()
+        try:
+            code, out, _ = self.run_cli(["-", "--format", "json"])
+        finally:
+            sys.stdin = old_stdin
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["parsed_lines"], 0)
 
 
 class FakeTty(io.StringIO):

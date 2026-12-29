@@ -56,7 +56,8 @@ unparsed, not as data.
 
 ```bash
 loglens app.log                  # full report
-loglens app.log access.log       # several files at once
+loglens app.log.gz               # gzip files decompressed automatically
+loglens app.log access.log       # several files at once (plain and .gz mix)
 cat app.log | loglens -          # read stdin
 loglens app.log --top 5          # top 5 errors/IPs/paths
 loglens app.log --level ERROR    # breakdowns for ERROR and above
@@ -77,7 +78,7 @@ $ loglens sample.log
  / /___/ /_/ / /_/ / /___/  __/ / / (__  )
 /_____/\____/\__, /_____/\___/_/ /_/____/
             /____/
-  log file analyzer  |  v0.2.1
+  log file analyzer  |  v0.3.0
 
 ── Summary ─────────────────────────────────────────────────────
   lines    11   parsed 10   unparsed 1
@@ -162,9 +163,11 @@ locally as above for a result you can see.
 
 ## Limits
 
-- Plain text logs only: no `.gz`/`.zip` input (pipe through
-  `zcat file.gz | loglens -`), no JSON-lines format, no follow/tail
-  mode.
+- Gzip input only: no `.zip`/`.bz2`/`.xz`, no JSON-lines format,
+  no follow/tail mode. Stdin (`-`) is read as plain text, never
+  decompressed. A corrupt or truncated `.gz` file is reported
+  like any other unreadable input: clear message, exit code `2`,
+  no partial report.
 - Exit code is `0` for a completed report even when errors were
   found, `2` when an input cannot be read. It is a report, not a
   monitor; check the JSON if a script needs a verdict.
